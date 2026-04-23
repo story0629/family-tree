@@ -1,0 +1,825 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>家族樹</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: system-ui, 'Noto Sans TC', sans-serif;
+  background: oklch(97% 0.01 80);
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#viewport {
+  width: 100%;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+  cursor: grab;
+}
+#viewport.dragging { cursor: grabbing; }
+
+#canvas {
+  position: absolute;
+  top: 0; left: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+#svg-layer {
+  position: absolute;
+  top: 0; left: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.node {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  color: #fff;
+  font-weight: 600;
+  font-size: 13px;
+  cursor: default;
+  transition: opacity 0.25s, transform 0.25s;
+  text-align: center;
+  line-height: 1.3;
+  padding: 4px 6px;
+}
+
+.node.spine  { width: 90px; height: 48px; }
+.node.root   { width: 100px; height: 52px; outline: 3px solid oklch(55% 0.22 140); outline-offset: 2px; }
+.node.branch { width: 72px; height: 40px; font-size: 11px; }
+
+.node.male-alive   { background: oklch(65% 0.15 250); }
+.node.female-alive { background: oklch(65% 0.15 350); }
+.node.male-dead    { background: oklch(55% 0.04 250); }
+.node.female-dead  { background: oklch(55% 0.04 350); }
+.node.unknown-dead { background: oklch(55% 0.04 0); }
+.node.unknown-alive{ background: oklch(60% 0.04 0); }
+.node.me-node      { background: oklch(70% 0.18 140); }
+
+.node.aborted {
+  background: oklch(55% 0.04 0);
+  outline: 2px dashed oklch(70% 0.04 0);
+  outline-offset: 2px;
+}
+
+.node.unknown-ancestor {
+  background: oklch(60% 0.04 0);
+  opacity: 0.55;
+  outline: 2px dashed oklch(60% 0.04 0);
+  outline-offset: 2px;
+}
+
+.node-note {
+  font-size: 9px;
+  font-weight: 400;
+  opacity: 0.85;
+  margin-top: 2px;
+}
+
+.aborted-mark {
+  font-size: 10px;
+  margin-top: 1px;
+  opacity: 0.9;
+}
+
+/* Badge */
+.badge {
+  position: absolute;
+  top: -8px;
+  right: -8px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: oklch(55% 0.18 250);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 10;
+  border: 1.5px solid #fff;
+  transition: background 0.2s, transform 0.15s;
+}
+.badge:hover { transform: scale(1.15); }
+.badge.open  { background: oklch(50% 0.12 15); }
+
+/* Sibling group */
+.sib-group {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: flex-start;
+  pointer-events: none;
+}
+.sib-group.right { align-items: flex-end; }
+
+.sib-node-wrap {
+  opacity: 0;
+  transform: scale(0.85);
+  transition: opacity 0.25s, transform 0.25s;
+  pointer-events: none;
+}
+.sib-node-wrap.visible {
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: all;
+}
+
+/* Tooltip */
+#tooltip {
+  position: fixed;
+  background: oklch(20% 0.02 250);
+  color: #fff;
+  font-size: 11px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  pointer-events: none;
+  z-index: 9999;
+  max-width: 160px;
+  line-height: 1.5;
+  opacity: 0;
+  transition: opacity 0.15s;
+  white-space: pre-wrap;
+}
+#tooltip.show { opacity: 1; }
+
+/* Legend hint */
+#hint {
+  position: fixed;
+  bottom: 16px;
+  right: 16px;
+  font-size: 10px;
+  color: oklch(55% 0.04 250);
+  pointer-events: none;
+  line-height: 1.8;
+  text-align: right;
+}
+</style>
+</head>
+<body>
+
+<div id="viewport">
+  <div id="canvas">
+    <svg id="svg-layer"></svg>
+  </div>
+</div>
+
+<div id="tooltip"></div>
+
+<div id="hint">
+  滾輪縮放 · 拖曳平移<br>
+  點擊 badge 展開親屬
+</div>
+
+<script>
+// ─── Data ────────────────────────────────────────────────────────────────────
+
+const PEOPLE = {
+  me:      { label:"我",       gender:"M", dead:false, isRoot:true },
+  twin:    { label:"大妹妹",   gender:"F", dead:false, note:"雙胞胎" },
+  aborted: { label:"(未知)",   gender:"?", dead:true,  note:"約1994，未出生" },
+  sis:     { label:"小妹妹",   gender:"F", dead:false },
+
+  dad:     { label:"爸",       gender:"M", dead:false },
+  mom:     { label:"媽",       gender:"F", dead:false },
+
+  d_b1:    { label:"大伯",     gender:"M", dead:false },
+  d_b2:    { label:"二伯",     gender:"M", dead:false },
+  d_s0:    { label:"大姑姑",   gender:"F", dead:true,  note:"3歲離世" },
+  d_s1:    { label:"姑姑",     gender:"F", dead:false },
+  d_b3:    { label:"四叔",     gender:"M", dead:true,  note:"2021離世" },
+  d_b4:    { label:"小叔叔",   gender:"M", dead:false },
+
+  m_s1:    { label:"大大阿姨", gender:"F", dead:false, note:"過寄" },
+  m_s2:    { label:"大阿姨",   gender:"F", dead:false, note:"過寄" },
+  m_b1:    { label:"大舅舅",   gender:"M", dead:true,  note:"1975離世" },
+  m_s3:    { label:"二阿姨",   gender:"F", dead:false },
+  m_b2:    { label:"二舅舅",   gender:"M", dead:false },
+  m_b3:    { label:"三舅舅",   gender:"M", dead:false, note:"過寄" },
+  m_b4:    { label:"四舅舅",   gender:"M", dead:false },
+  m_s4:    { label:"三阿姨",   gender:"F", dead:false },
+
+  gp:      { label:"阿公",     gender:"M", dead:true,  note:"2005離世" },
+  gm:      { label:"阿嬤",     gender:"F", dead:true,  note:"2002離世" },
+  mgp:     { label:"外公",     gender:"M", dead:true,  note:"1994離世" },
+  mgm:     { label:"外婆",     gender:"F", dead:true,  note:"1999離世" },
+
+  gp_b1:   { label:"大伯公",   gender:"M", dead:true },
+  gp_s1:   { label:"大姑婆",   gender:"F", dead:true },
+  gp_s2:   { label:"小姑婆",   gender:"F", dead:true, note:"送養，2025離世" },
+
+  gm_b1:   { label:"大舅公",   gender:"M", dead:true },
+  gm_b2:   { label:"二舅公",   gender:"M", dead:true },
+  gm_s1:   { label:"姨婆",     gender:"F", dead:true },
+
+  mgp_b1:  { label:"大外伯公", gender:"M", dead:false, note:"無子嗣" },
+  mgp_b2:  { label:"三叔公",   gender:"M", dead:true },
+  mgp_b3:  { label:"四叔公",   gender:"M", dead:false },
+
+  ggp:     { label:"男阿祖",   gender:"M", dead:true, note:"約1978離世" },
+  ggm:     { label:"女阿祖",   gender:"F", dead:true, note:"約1950離世" },
+  mggp:    { label:"？",       gender:"?", dead:false, note:"資料不詳", unknownAncestor:true },
+  mggm:    { label:"？",       gender:"?", dead:false, note:"資料不詳", unknownAncestor:true },
+};
+
+// Siblings that can be expanded from spine nodes
+const SIBLINGS = {
+  dad:  { side:"left",  members:["d_b1","d_b2","d_s0","d_s1","d_b3","d_b4"] },
+  mom:  { side:"right", members:["m_s1","m_s2","m_b1","m_s3","m_b2","m_b3","m_b4","m_s4"] },
+  gp:   { side:"left",  members:["gp_b1","gp_s1","gp_s2"] },
+  gm:   { side:"left",  members:["gm_b1","gm_b2","gm_s1"] },
+  mgp:  { side:"right", members:["mgp_b1","mgp_b2","mgp_b3"] },
+  mgm:  { side:"right", members:[] },
+  ggp:  { side:"left",  members:[] },
+};
+
+// ─── Layout constants ─────────────────────────────────────────────────────────
+
+const GEN_H     = 130;   // vertical gap between generations
+const COUPLE_GAP = 20;   // gap between couple pairs
+const PAIR_GAP   = 160;  // horizontal gap between dad-side and mom-side pairs
+const SIB_GAP    = 55;   // vertical gap between sibling nodes
+const SIB_OFFSET = 120;  // horizontal distance from spine node to sibling column
+
+// Spine node sizes
+const W_ROOT  = 100, H_ROOT  = 52;
+const W_SPINE = 90,  H_SPINE = 48;
+const W_BRANCH= 72,  H_BRANCH= 40;
+
+// ─── State ────────────────────────────────────────────────────────────────────
+
+let scale = 1;
+let tx = 0, ty = 0;
+let dragging = false;
+let dragStart = { x:0, y:0, tx:0, ty:0 };
+let touches = {};
+
+const expanded = {};  // id -> bool
+const nodeEls = {};   // id -> DOM element
+const nodePos = {};   // id -> {x, y, w, h}  (canvas coords, top-left)
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+
+function cx(id) { return nodePos[id].x + nodePos[id].w / 2; }
+function cy(id) { return nodePos[id].y + nodePos[id].h / 2; }
+
+function nodeClass(id) {
+  const p = PEOPLE[id];
+  if (p.isRoot) return 'me-node';
+  if (id === 'aborted') return '';
+  if (p.unknownAncestor) return '';
+  const g = p.gender === 'M' ? 'male' : p.gender === 'F' ? 'female' : 'unknown';
+  const s = p.dead ? 'dead' : 'alive';
+  return `${g}-${s}`;
+}
+
+// ─── Build DOM nodes ──────────────────────────────────────────────────────────
+
+function createNodeEl(id, isBranch) {
+  const p = PEOPLE[id];
+  const el = document.createElement('div');
+  el.className = 'node';
+
+  if (isBranch) {
+    el.classList.add('branch');
+  } else if (p.isRoot) {
+    el.classList.add('root');
+  } else {
+    el.classList.add('spine');
+  }
+
+  if (id === 'aborted') {
+    el.classList.add('aborted');
+  } else if (p.unknownAncestor) {
+    el.classList.add('unknown-ancestor');
+  } else {
+    const cls = nodeClass(id);
+    if (cls) el.classList.add(cls);
+  }
+
+  const labelEl = document.createElement('span');
+  labelEl.textContent = p.label;
+  el.appendChild(labelEl);
+
+  if (id === 'aborted') {
+    const mark = document.createElement('span');
+    mark.className = 'aborted-mark';
+    mark.textContent = '×';
+    el.appendChild(mark);
+  }
+
+  if (p.note && !isBranch) {
+    const noteEl = document.createElement('span');
+    noteEl.className = 'node-note';
+    noteEl.textContent = p.note;
+    el.appendChild(noteEl);
+  }
+
+  // Tooltip
+  const tooltipText = [p.label, p.note].filter(Boolean).join('\n');
+  el.addEventListener('mouseenter', (e) => showTooltip(e, id));
+  el.addEventListener('mousemove',  (e) => moveTooltip(e));
+  el.addEventListener('mouseleave', hideTooltip);
+
+  return el;
+}
+
+// ─── Compute spine layout ─────────────────────────────────────────────────────
+// We fix the spine positions absolutely, then attach branch groups.
+
+function computeSpinePositions() {
+  // Origin: "me" node will be centered on screen later.
+  // We compute relative to a local origin, then shift.
+
+  // Generation 0 — me, twin, aborted, sis
+  // Layout: sis | aborted | me | twin  (arranged around me as center)
+  // Actually let's put me at x=0, and siblings around it
+  // Order: sis ... aborted ... me ... twin
+  // Spacing: ~110px between each
+
+  const gen0_y = 0;
+  const spacing0 = 108;
+  // me at center (0,0)
+  // left: aborted(-108), sis(-216)
+  // right: twin(+108)
+  nodePos['me']      = { x: -W_ROOT/2,           y: gen0_y - H_ROOT/2,  w: W_ROOT,  h: H_ROOT  };
+  nodePos['twin']    = { x:  spacing0 - W_SPINE/2, y: gen0_y - H_SPINE/2, w: W_SPINE, h: H_SPINE };
+  nodePos['aborted'] = { x: -spacing0 - W_SPINE/2, y: gen0_y - H_SPINE/2, w: W_SPINE, h: H_SPINE };
+  nodePos['sis']     = { x: -spacing0*2 - W_SPINE/2, y: gen0_y - H_SPINE/2, w: W_SPINE, h: H_SPINE };
+
+  // Generation 1 — dad, mom
+  const gen1_y = gen0_y - GEN_H;
+  const dadX = -PAIR_GAP / 2 - W_SPINE / 2;
+  const momX =  PAIR_GAP / 2 - W_SPINE / 2;
+  nodePos['dad'] = { x: dadX, y: gen1_y - H_SPINE/2, w: W_SPINE, h: H_SPINE };
+  nodePos['mom'] = { x: momX, y: gen1_y - H_SPINE/2, w: W_SPINE, h: H_SPINE };
+
+  // Generation 2 — gp, gm, mgp, mgm
+  const gen2_y = gen1_y - GEN_H;
+  const gpX  = dadX - COUPLE_GAP / 2 - W_SPINE;
+  const gmX  = dadX + COUPLE_GAP / 2;
+  const mgpX = momX - COUPLE_GAP / 2 - W_SPINE;
+  const mgmX = momX + COUPLE_GAP / 2;
+  nodePos['gp']  = { x: gpX,  y: gen2_y - H_SPINE/2, w: W_SPINE, h: H_SPINE };
+  nodePos['gm']  = { x: gmX,  y: gen2_y - H_SPINE/2, w: W_SPINE, h: H_SPINE };
+  nodePos['mgp'] = { x: mgpX, y: gen2_y - H_SPINE/2, w: W_SPINE, h: H_SPINE };
+  nodePos['mgm'] = { x: mgmX, y: gen2_y - H_SPINE/2, w: W_SPINE, h: H_SPINE };
+
+  // Generation 3 — ggp, ggm, mggp, mggm
+  const gen3_y = gen2_y - GEN_H;
+  const ggpX  = gpX  - COUPLE_GAP / 2;
+  const ggmX  = gpX  + W_SPINE + COUPLE_GAP / 2;
+  const mggpX = mgpX - COUPLE_GAP / 2;
+  const mggmX = mgpX + W_SPINE + COUPLE_GAP / 2;
+  nodePos['ggp']  = { x: ggpX,  y: gen3_y - H_SPINE/2, w: W_SPINE, h: H_SPINE };
+  nodePos['ggm']  = { x: ggmX,  y: gen3_y - H_SPINE/2, w: W_SPINE, h: H_SPINE };
+  nodePos['mggp'] = { x: mggpX, y: gen3_y - H_SPINE/2, w: W_SPINE, h: H_SPINE };
+  nodePos['mggm'] = { x: mggmX, y: gen3_y - H_SPINE/2, w: W_SPINE, h: H_SPINE };
+}
+
+// ─── Compute sibling group positions ─────────────────────────────────────────
+
+function getSiblingGroupPos(anchorId) {
+  const sib = SIBLINGS[anchorId];
+  if (!sib || sib.members.length === 0) return [];
+  const anchor = nodePos[anchorId];
+  const anchorCY = anchor.y + anchor.h / 2;
+  const totalH = sib.members.length * H_BRANCH + (sib.members.length - 1) * (SIB_GAP - H_BRANCH);
+  const startY = anchorCY - totalH / 2;
+
+  return sib.members.map((id, i) => {
+    const y = startY + i * SIB_GAP - H_BRANCH / 2;
+    let x;
+    if (sib.side === 'left') {
+      x = anchor.x - SIB_OFFSET - W_BRANCH;
+    } else {
+      x = anchor.x + anchor.w + SIB_OFFSET;
+    }
+    return { id, x, y, w: W_BRANCH, h: H_BRANCH };
+  });
+}
+
+// ─── Render ───────────────────────────────────────────────────────────────────
+
+function positionEl(el, x, y) {
+  el.style.left = x + 'px';
+  el.style.top  = y + 'px';
+}
+
+function buildSpineNodes() {
+  const spineIds = ['me','twin','aborted','sis','dad','mom','gp','gm','mgp','mgm','ggp','ggm','mggp','mggm'];
+  spineIds.forEach(id => {
+    const el = createNodeEl(id, false);
+    const pos = nodePos[id];
+    el.style.width  = pos.w + 'px';
+    el.style.height = pos.h + 'px';
+    positionEl(el, pos.x, pos.y);
+    canvas.appendChild(el);
+    nodeEls[id] = el;
+  });
+}
+
+function buildBadges() {
+  Object.keys(SIBLINGS).forEach(anchorId => {
+    const sib = SIBLINGS[anchorId];
+    const count = sib.members.length;
+    const anchor = nodeEls[anchorId];
+    if (!anchor) return;
+
+    const badge = document.createElement('div');
+    badge.className = 'badge';
+    badge.dataset.anchor = anchorId;
+
+    if (count === 0) {
+      badge.textContent = '?';
+      badge.title = '資料不詳';
+      badge.addEventListener('click', (e) => {
+        e.stopPropagation();
+        showTooltipAt(e.clientX, e.clientY, '資料不詳');
+        setTimeout(hideTooltip, 1800);
+      });
+    } else {
+      badge.textContent = '+' + count;
+      badge.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleSiblings(anchorId, badge);
+      });
+    }
+
+    anchor.style.position = 'absolute'; // ensure
+    anchor.appendChild(badge);
+  });
+}
+
+// Sibling wrapper elements keyed by anchorId
+const sibGroupEls = {};
+const sibWrapEls  = {};  // anchorId -> array of wrap els
+
+function buildSiblingGroups() {
+  Object.keys(SIBLINGS).forEach(anchorId => {
+    const sib = SIBLINGS[anchorId];
+    if (sib.members.length === 0) return;
+
+    const group = document.createElement('div');
+    group.className = 'sib-group' + (sib.side === 'right' ? ' right' : '');
+    group.style.position = 'absolute';
+    group.style.pointerEvents = 'none';
+
+    const positions = getSiblingGroupPos(anchorId);
+    const wraps = [];
+
+    sib.members.forEach((id, i) => {
+      const pos = positions[i];
+      nodePos[id] = { x: pos.x, y: pos.y, w: pos.w, h: pos.h };
+
+      const wrap = document.createElement('div');
+      wrap.className = 'sib-node-wrap';
+      wrap.style.position = 'absolute';
+      wrap.style.left = pos.x + 'px';
+      wrap.style.top  = pos.y + 'px';
+
+      const el = createNodeEl(id, true);
+      el.style.width  = pos.w + 'px';
+      el.style.height = pos.h + 'px';
+      el.style.position = 'relative';
+
+      wrap.appendChild(el);
+      group.appendChild(wrap);
+      canvas.appendChild(wrap);
+      nodeEls[id] = el;
+      wraps.push(wrap);
+    });
+
+    sibGroupEls[anchorId] = group;
+    sibWrapEls[anchorId]  = wraps;
+  });
+}
+
+function toggleSiblings(anchorId, badge) {
+  const isOpen = expanded[anchorId];
+  expanded[anchorId] = !isOpen;
+
+  const wraps = sibWrapEls[anchorId];
+  if (!wraps) return;
+
+  if (!isOpen) {
+    badge.textContent = '×';
+    badge.classList.add('open');
+    wraps.forEach((w, i) => {
+      setTimeout(() => w.classList.add('visible'), i * 30);
+    });
+  } else {
+    badge.textContent = '+' + wraps.length;
+    badge.classList.remove('open');
+    wraps.forEach(w => w.classList.remove('visible'));
+  }
+
+  redrawSVG();
+}
+
+// ─── SVG lines ────────────────────────────────────────────────────────────────
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const LINE_COLOR  = 'oklch(70% 0.05 250)';
+const LINE_DASHED = '5,4';
+
+function makeLine(x1,y1,x2,y2, dashed) {
+  const l = document.createElementNS(SVG_NS, 'line');
+  l.setAttribute('x1', x1); l.setAttribute('y1', y1);
+  l.setAttribute('x2', x2); l.setAttribute('y2', y2);
+  l.setAttribute('stroke', LINE_COLOR);
+  l.setAttribute('stroke-width', '2');
+  if (dashed) l.setAttribute('stroke-dasharray', LINE_DASHED);
+  return l;
+}
+
+function makePath(d, dashed) {
+  const p = document.createElementNS(SVG_NS, 'path');
+  p.setAttribute('d', d);
+  p.setAttribute('stroke', LINE_COLOR);
+  p.setAttribute('stroke-width', '2');
+  p.setAttribute('fill', 'none');
+  if (dashed) p.setAttribute('stroke-dasharray', LINE_DASHED);
+  return p;
+}
+
+// Couple horizontal line between two nodes
+function drawCoupleLine(svg, id1, id2, dashed) {
+  const x1 = nodePos[id1].x + nodePos[id1].w;
+  const y  = nodePos[id1].y + nodePos[id1].h / 2;
+  const x2 = nodePos[id2].x;
+  svg.appendChild(makeLine(x1, y, x2, y, dashed));
+}
+
+// Vertical line from parent couple midpoint down to child
+function drawParentChildLine(svg, p1, p2, childId) {
+  const px1 = nodePos[p1].x + nodePos[p1].w;
+  const px2 = nodePos[p2].x;
+  const midX = (px1 + px2) / 2;
+  const parentY = nodePos[p1].y + nodePos[p1].h;
+  const childTopX = cx(childId);
+  const childTopY = nodePos[childId].y;
+  const midY = (parentY + childTopY) / 2;
+
+  const d = `M ${midX} ${parentY} L ${midX} ${midY} L ${childTopX} ${midY} L ${childTopX} ${childTopY}`;
+  svg.appendChild(makePath(d));
+}
+
+// For generation 0: multiple children from dad+mom
+function drawChildrenLines(svg, p1, p2, childIds) {
+  const px1 = nodePos[p1].x + nodePos[p1].w;
+  const px2 = nodePos[p2].x;
+  const midX = (px1 + px2) / 2;
+  const parentY = nodePos[p1].y + nodePos[p1].h;
+
+  const childTops = childIds.map(id => ({ x: cx(id), y: nodePos[id].y }));
+  const minChildY = Math.min(...childTops.map(c => c.y));
+  const midY = parentY + (minChildY - parentY) / 2;
+
+  // Vertical down from couple midpoint
+  svg.appendChild(makeLine(midX, parentY, midX, midY));
+
+  // Horizontal bar
+  const leftX  = Math.min(...childTops.map(c => c.x));
+  const rightX = Math.max(...childTops.map(c => c.x));
+  if (leftX < rightX) svg.appendChild(makeLine(leftX, midY, rightX, midY));
+
+  // Drop to each child
+  childTops.forEach(c => {
+    svg.appendChild(makeLine(c.x, midY, c.x, c.y));
+  });
+}
+
+// Grandparent to parent: couple mid → child mid
+function drawGPtoParent(svg, gp1, gp2, parentId) {
+  const px1 = nodePos[gp1].x + nodePos[gp1].w;
+  const px2 = nodePos[gp2].x;
+  const midX = (px1 + px2) / 2;
+  const parentY = nodePos[gp1].y + nodePos[gp1].h;
+  const childTopX = cx(parentId);
+  const childTopY = nodePos[parentId].y;
+  const midY = parentY + (childTopY - parentY) / 2;
+
+  const d = `M ${midX} ${parentY} L ${midX} ${midY} L ${childTopX} ${midY} L ${childTopX} ${childTopY}`;
+  svg.appendChild(makePath(d));
+}
+
+// Sibling branch line (dashed)
+function drawSiblingLine(svg, anchorId, sibId) {
+  const sib = SIBLINGS[anchorId];
+  const ax = sib.side === 'left' ? nodePos[anchorId].x : nodePos[anchorId].x + nodePos[anchorId].w;
+  const ay = cy(anchorId);
+  const sx = sib.side === 'left' ? nodePos[sibId].x + nodePos[sibId].w : nodePos[sibId].x;
+  const sy = cy(sibId);
+  const midX = (ax + sx) / 2;
+
+  const d = `M ${ax} ${ay} L ${midX} ${ay} L ${midX} ${sy} L ${sx} ${sy}`;
+  svg.appendChild(makePath(d, true));
+}
+
+function redrawSVG() {
+  const svg = document.getElementById('svg-layer');
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  // Gen 3 couple lines
+  drawCoupleLine(svg, 'ggp', 'ggm');
+  drawCoupleLine(svg, 'mggp', 'mggm', true); // dashed = unknown
+
+  // Gen 3 → Gen 2
+  drawGPtoParent(svg, 'ggp', 'ggm', 'gp');
+  // mggp/mggm are unknown, still draw a dashed line
+  drawGPtoParent(svg, 'mggp', 'mggm', 'mgp');
+
+  // Gen 2 couple lines
+  drawCoupleLine(svg, 'gp', 'gm');
+  drawCoupleLine(svg, 'mgp', 'mgm');
+
+  // Gen 2 → Gen 1
+  drawGPtoParent(svg, 'gp', 'gm', 'dad');
+  drawGPtoParent(svg, 'mgp', 'mgm', 'mom');
+
+  // Gen 1 couple line
+  drawCoupleLine(svg, 'dad', 'mom');
+
+  // Gen 1 → Gen 0 (all children)
+  drawChildrenLines(svg, 'dad', 'mom', ['sis','aborted','me','twin']);
+
+  // Expanded sibling lines
+  Object.keys(SIBLINGS).forEach(anchorId => {
+    if (!expanded[anchorId]) return;
+    const sib = SIBLINGS[anchorId];
+    sib.members.forEach(sibId => {
+      drawSiblingLine(svg, anchorId, sibId);
+    });
+  });
+}
+
+// ─── Zoom / Pan ───────────────────────────────────────────────────────────────
+
+const viewport = document.getElementById('viewport');
+const canvas   = document.getElementById('canvas');
+
+function applyTransform() {
+  canvas.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
+}
+
+viewport.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const rect = viewport.getBoundingClientRect();
+  const mouseX = e.clientX - rect.left;
+  const mouseY = e.clientY - rect.top;
+
+  const delta = e.deltaY > 0 ? 0.9 : 1.1;
+  const newScale = Math.min(2.5, Math.max(0.3, scale * delta));
+
+  // Zoom toward cursor
+  tx = mouseX - (mouseX - tx) * (newScale / scale);
+  ty = mouseY - (mouseY - ty) * (newScale / scale);
+  scale = newScale;
+  applyTransform();
+}, { passive: false });
+
+viewport.addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  dragging = true;
+  dragStart = { x: e.clientX, y: e.clientY, tx, ty };
+  viewport.classList.add('dragging');
+});
+
+window.addEventListener('mousemove', (e) => {
+  if (!dragging) return;
+  tx = dragStart.tx + (e.clientX - dragStart.x);
+  ty = dragStart.ty + (e.clientY - dragStart.y);
+  applyTransform();
+});
+
+window.addEventListener('mouseup', () => {
+  dragging = false;
+  viewport.classList.remove('dragging');
+});
+
+// Touch
+let lastTouchDist = null;
+let lastTouchMid  = null;
+
+viewport.addEventListener('touchstart', (e) => {
+  if (e.touches.length === 1) {
+    dragging = true;
+    dragStart = { x: e.touches[0].clientX, y: e.touches[0].clientY, tx, ty };
+    lastTouchDist = null;
+  } else if (e.touches.length === 2) {
+    dragging = false;
+    lastTouchDist = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY
+    );
+    lastTouchMid = {
+      x: (e.touches[0].clientX + e.touches[1].clientX) / 2,
+      y: (e.touches[0].clientY + e.touches[1].clientY) / 2,
+    };
+  }
+  e.preventDefault();
+}, { passive: false });
+
+viewport.addEventListener('touchmove', (e) => {
+  if (e.touches.length === 1 && dragging) {
+    tx = dragStart.tx + (e.touches[0].clientX - dragStart.x);
+    ty = dragStart.ty + (e.touches[0].clientY - dragStart.y);
+    applyTransform();
+  } else if (e.touches.length === 2 && lastTouchDist !== null) {
+    const dist = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY
+    );
+    const mid = {
+      x: (e.touches[0].clientX + e.touches[1].clientX) / 2,
+      y: (e.touches[0].clientY + e.touches[1].clientY) / 2,
+    };
+    const rect = viewport.getBoundingClientRect();
+    const newScale = Math.min(2.5, Math.max(0.3, scale * (dist / lastTouchDist)));
+    tx = mid.x - rect.left - ((mid.x - rect.left - tx) * (newScale / scale));
+    ty = mid.y - rect.top  - ((mid.y - rect.top  - ty) * (newScale / scale));
+    scale = newScale;
+    lastTouchDist = dist;
+    lastTouchMid  = mid;
+    applyTransform();
+  }
+  e.preventDefault();
+}, { passive: false });
+
+viewport.addEventListener('touchend', () => {
+  dragging = false;
+  lastTouchDist = null;
+});
+
+// ─── Tooltip ──────────────────────────────────────────────────────────────────
+
+const tooltipEl = document.getElementById('tooltip');
+
+function showTooltip(e, id) {
+  const p = PEOPLE[id];
+  const lines = [p.label];
+  if (p.note) lines.push(p.note);
+  if (p.dead) lines.push('（已離世）');
+  tooltipEl.textContent = lines.join('\n');
+  tooltipEl.classList.add('show');
+  moveTooltip(e);
+}
+
+function showTooltipAt(x, y, text) {
+  tooltipEl.textContent = text;
+  tooltipEl.classList.add('show');
+  tooltipEl.style.left = (x + 12) + 'px';
+  tooltipEl.style.top  = (y - 10) + 'px';
+}
+
+function moveTooltip(e) {
+  tooltipEl.style.left = (e.clientX + 12) + 'px';
+  tooltipEl.style.top  = (e.clientY - 10) + 'px';
+}
+
+function hideTooltip() {
+  tooltipEl.classList.remove('show');
+}
+
+// ─── Init ─────────────────────────────────────────────────────────────────────
+
+function init() {
+  computeSpinePositions();
+  buildSpineNodes();
+  buildSiblingGroups();
+  buildBadges();
+  redrawSVG();
+  centerOnMe();
+}
+
+function centerOnMe() {
+  const vw = viewport.clientWidth;
+  const vh = viewport.clientHeight;
+  // "me" is at canvas coords (0,0) center
+  tx = vw / 2;
+  ty = vh * 0.78;  // slightly below center
+  scale = 1;
+  applyTransform();
+}
+
+init();
+</script>
+</body>
+</html>
